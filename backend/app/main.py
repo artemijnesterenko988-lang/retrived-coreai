@@ -1,41 +1,34 @@
-"""COREVA AI API.
-
-Все запросы к базе идут от имени пользователя (JWT и RLS), сервисный ключ не нужен.
-Лимиты тарифа проверяются функцией consume_request в базе.
-"""
-
+"""COREVA AI API."""
 import hashlib
 import json
 import os
 import secrets
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Literal
+from pathlib import Path
+from urllib.parse import quote
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
 SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY", "")
+SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
 MODEL_API_BASE_URL = os.getenv("MODEL_API_BASE_URL", "").rstrip("/")
 MODEL_API_KEY = os.getenv("MODEL_API_KEY", "")
 MODEL_NAME = os.getenv("MODEL_NAME", "")
-CORS_ORIGINS = [
-    o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",") if o.strip()
-]
+CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",") if o.strip()]
 MAX_CHARS = 8000
-REQUEST_TOKEN_BUDGET = 4000  # заявленный бюджет токенов на запрос, сверяется с тарифом
+REQUEST_TOKEN_BUDGET = int(os.getenv("REQUEST_TOKEN_BUDGET", "4000"))
 
-app = FastAPI(title="COREVA AI API", version="0.2.0")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=CORS_ORIGINS,
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
-)
+app = FastAPI(title="COREVA AI API", version="0.3.0")
+app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_credentials=False,
+                   allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+                   allow_headers=["Authorization", "Content-Type"])
 
 
 class Message(BaseModel):
@@ -51,12 +44,28 @@ class KeyCreate(BaseModel):
     name: str = Field(min_length=1, max_length=60)
 
 
+class GeneratedFile(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+    content: str = Field(min_length=1, max_length=2_000_000)
+    mime_type: str = Field(default="text/plain; charset=utf-8", max_length=120)
+
+
+@dataclass(frozen=True)
+class AuthContext:
+    user_id: str
+    credential: str
+    api_key: bool = False
+
+
 def supa_headers(token: str) -> dict:
-    return {
-        "apikey": SUPABASE_ANON_KEY,
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-    }
+    return {"apikey": SUPABASE_ANON_KEY, "Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+
+def service_headers() -> dict:
+    if not SUPABASE_SERVICE_ROLE_KEY:
+        raise HTTPException(status_code=503, detail="API-ключи временно недоступны на сервере")
+    return {"apikey": SUPABASE_SERVICE_ROLE_KEY, "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+            "Content-Type": "application/json"}
 
 
 def require_config():
@@ -64,17 +73,47 @@ def require_config():
         raise HTTPException(status_code=503, detail="Авторизация не настроена на сервере")
 
 
+def generate_api_key() -> str:
+    return "cv_" + secrets.token_urlsafe(32)
+
+
+def hash_api_key(raw_key: str) -> str:
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
 async def current_user(authorization: str | None) -> tuple[str, str]:
-    """Возвращает (user_id, token), если JWT валиден."""
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Нужна авторизация")
     require_config()
-    token = authorization.removeprefix("Bearer ")
+    token = authorization.removeprefix("Bearer ").strip()
+    if not token or token.startswith("cv_"):
+        raise HTTPException(status_code=401, detail="Сессия недействительна")
     async with httpx.AsyncClient(timeout=10) as client:
         r = await client.get(f"{SUPABASE_URL}/auth/v1/user", headers=supa_headers(token))
     if r.status_code != 200:
         raise HTTPException(status_code=401, detail="Сессия недействительна, войдите заново")
     return r.json()["id"], token
+
+
+async def authenticate(authorization: str | None) -> AuthContext:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Нужна авторизация")
+    credential = authorization.removeprefix("Bearer ").strip()
+    if credential.startswith("cv_"):
+        require_config()
+        headers = service_headers()
+        digest = hash_api_key(credential)
+        params = f"api_keys?select=user_id&key_hash=eq.{digest}&revoked_at=is.null&limit=1"
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.get(f"{SUPABASE_URL}/rest/v1/{params}", headers=headers)
+        if r.status_code != 200:
+            raise HTTPException(status_code=503, detail="Не удалось проверить API-ключ")
+        rows = r.json()
+        if not rows:
+            raise HTTPException(status_code=401, detail="API-ключ недействителен или отозван")
+        return AuthContext(user_id=rows[0]["user_id"], credential=digest, api_key=True)
+    uid, token = await current_user(authorization)
+    return AuthContext(user_id=uid, credential=token, api_key=False)
 
 
 async def supa_get(token: str, path: str):
@@ -85,6 +124,137 @@ async def supa_get(token: str, path: str):
     return r.json()
 
 
+
+@app.get("/v1/files")
+async def list_files(authorization: str | None = Header(default=None)):
+    uid, token = await current_user(authorization)
+    rows = await supa_get(token, f"files?select=id,filename,size_bytes,mime_type,created_at&user_id=eq.{uid}&order=created_at.desc")
+    return {"data": rows}
+
+
+@app.post("/v1/files", status_code=201)
+async def upload_file(file: UploadFile = File(...), authorization: str | None = Header(default=None)):
+    uid, token = await current_user(authorization)
+    if not SUPABASE_URL:
+        raise HTTPException(status_code=503, detail="Хранилище не настроено")
+    if file.size is None:
+        raise HTTPException(status_code=400, detail="Не удалось определить размер файла")
+
+    profiles = await supa_get(token, f"profiles?select=plan&id=eq.{uid}")
+    if not profiles:
+        raise HTTPException(status_code=404, detail="Профиль не найден")
+    plans = await supa_get(token, f"plans?select=max_file_mb&id=eq.{profiles[0]['plan']}")
+    if not plans:
+        raise HTTPException(status_code=404, detail="Тариф не найден")
+    max_bytes = int(plans[0]["max_file_mb"]) * 1024 * 1024
+    if file.size < 1 or file.size > max_bytes:
+        raise HTTPException(status_code=413, detail=f"Размер файла превышает лимит тарифа ({plans[0]['max_file_mb']} МБ)")
+
+    filename = Path(file.filename or "upload.bin").name.replace(chr(92), "_").replace("/", "_").strip()
+    if not filename or filename in {".", ".."}:
+        filename = "upload.bin"
+    storage_path = f"{uid}/{secrets.token_hex(16)}-{filename}"
+    encoded_path = quote(storage_path, safe="/")
+    content_type = file.content_type or "application/octet-stream"
+
+    async def file_chunks():
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            yield chunk
+
+    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, read=180.0)) as client:
+        uploaded = await client.post(
+            f"{SUPABASE_URL}/storage/v1/object/user-files/{encoded_path}",
+            headers={**supa_headers(token), "Content-Type": content_type, "x-upsert": "false"},
+            content=file_chunks(),
+        )
+    if uploaded.status_code not in (200, 201):
+        raise HTTPException(status_code=502, detail="Не удалось загрузить файл в хранилище")
+
+    record = {"user_id": uid, "filename": filename, "storage_path": storage_path,
+              "size_bytes": file.size, "mime_type": content_type}
+    async with httpx.AsyncClient(timeout=10) as client:
+        saved = await client.post(f"{SUPABASE_URL}/rest/v1/files",
+            headers={**supa_headers(token), "Prefer": "return=representation"}, json=record)
+        if saved.status_code not in (200, 201) or not saved.json():
+            await client.delete(
+                f"{SUPABASE_URL}/storage/v1/object/user-files/{encoded_path}",
+                headers=supa_headers(token),
+            )
+            raise HTTPException(status_code=502, detail="Файл загружен, но запись метаданных не сохранена")
+    return {"file": saved.json()[0]}
+
+
+
+@app.post("/v1/files/generated", status_code=201)
+async def save_generated_file(body: GeneratedFile, authorization: str | None = Header(default=None)):
+    uid, token = await current_user(authorization)
+    profiles = await supa_get(token, f"profiles?select=plan&id=eq.{uid}")
+    if not profiles:
+        raise HTTPException(status_code=404, detail="Профиль не найден")
+    plans = await supa_get(token, f"plans?select=max_file_mb&id=eq.{profiles[0]['plan']}")
+    if not plans:
+        raise HTTPException(status_code=404, detail="Тариф не найден")
+
+    content = body.content.encode("utf-8")
+    max_bytes = int(plans[0]["max_file_mb"]) * 1024 * 1024
+    if len(content) > max_bytes:
+        raise HTTPException(status_code=413, detail=f"Размер файла превышает лимит тарифа ({plans[0]['max_file_mb']} МБ)")
+
+    filename = Path(body.filename).name.replace(chr(92), "_").replace("/", "_").strip() or "generated.txt"
+    storage_path = f"{uid}/{secrets.token_hex(16)}-{filename}"
+    encoded_path = quote(storage_path, safe="/")
+    async with httpx.AsyncClient(timeout=60) as client:
+        uploaded = await client.post(
+            f"{SUPABASE_URL}/storage/v1/object/user-files/{encoded_path}",
+            headers={**supa_headers(token), "Content-Type": body.mime_type, "x-upsert": "false"},
+            content=content,
+        )
+        if uploaded.status_code not in (200, 201):
+            raise HTTPException(status_code=502, detail="Не удалось сохранить сгенерированный файл")
+        saved = await client.post(
+            f"{SUPABASE_URL}/rest/v1/files",
+            headers={**supa_headers(token), "Prefer": "return=representation"},
+            json={"user_id": uid, "filename": filename, "storage_path": storage_path,
+                  "size_bytes": len(content), "mime_type": body.mime_type},
+        )
+        if saved.status_code not in (200, 201) or not saved.json():
+            await client.delete(f"{SUPABASE_URL}/storage/v1/object/user-files/{encoded_path}",
+                                headers=supa_headers(token))
+            raise HTTPException(status_code=502, detail="Файл создан, но метаданные не сохранены")
+    return {"file": saved.json()[0]}
+
+
+@app.get("/v1/files/{file_id}/download")
+async def download_file(file_id: str, authorization: str | None = Header(default=None)):
+    uid, token = await current_user(authorization)
+    rows = await supa_get(token, f"files?select=id,storage_path,filename&user_id=eq.{uid}&id=eq.{quote(file_id, safe='')}")
+    if not rows:
+        raise HTTPException(status_code=404, detail="Файл не найден")
+    storage_path = quote(rows[0]["storage_path"], safe="/")
+    async with httpx.AsyncClient(timeout=10) as client:
+        signed = await client.post(
+            f"{SUPABASE_URL}/storage/v1/object/sign/user-files/{storage_path}",
+            headers=supa_headers(token),
+            json={"expiresIn": 300},
+        )
+    if signed.status_code != 200:
+        raise HTTPException(status_code=502, detail="Не удалось создать ссылку на скачивание")
+    signed_path = signed.json().get("signedURL")
+    if not signed_path:
+        raise HTTPException(status_code=502, detail="Хранилище не вернуло подписанную ссылку")
+    if signed_path.startswith("http://") or signed_path.startswith("https://"):
+        url = signed_path
+    elif signed_path.startswith("/storage/v1/"):
+        url = f"{SUPABASE_URL}{signed_path}"
+    elif signed_path.startswith("/"):
+        url = f"{SUPABASE_URL}/storage/v1{signed_path}"
+    else:
+        url = f"{SUPABASE_URL}/storage/v1/{signed_path}"
+    return {"url": url, "expires_in": 300, "filename": rows[0]["filename"]}
+
 @app.get("/health")
 async def health():
     return {"status": "ok"}
@@ -92,10 +262,9 @@ async def health():
 
 @app.get("/ready")
 async def ready():
-    return {
-        "auth_configured": bool(SUPABASE_URL and SUPABASE_ANON_KEY),
-        "model_configured": bool(MODEL_API_BASE_URL and MODEL_API_KEY and MODEL_NAME),
-    }
+    return {"auth_configured": bool(SUPABASE_URL and SUPABASE_ANON_KEY),
+            "model_configured": bool(MODEL_API_BASE_URL and MODEL_API_KEY and MODEL_NAME),
+            "api_key_auth_configured": bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)}
 
 
 @app.get("/v1/models")
@@ -109,12 +278,13 @@ async def list_models(authorization: str | None = Header(default=None)):
 @app.get("/v1/subscription")
 async def subscription(authorization: str | None = Header(default=None)):
     uid, token = await current_user(authorization)
-    profile = (await supa_get(token, f"profiles?select=plan,role&id=eq.{uid}"))
+    profile = await supa_get(token, f"profiles?select=plan,role&id=eq.{uid}")
     if not profile:
         raise HTTPException(status_code=404, detail="Профиль не найден")
-    plan_id = profile[0]["plan"]
-    plan = (await supa_get(token, f"plans?select=*&id=eq.{plan_id}"))[0]
-    return {"plan": plan, "role": profile[0]["role"]}
+    plan = await supa_get(token, f"plans?select=*&id=eq.{profile[0]['plan']}")
+    if not plan:
+        raise HTTPException(status_code=404, detail="Тариф не найден")
+    return {"plan": plan[0], "role": profile[0]["role"]}
 
 
 @app.get("/v1/usage")
@@ -122,36 +292,26 @@ async def usage(authorization: str | None = Header(default=None)):
     uid, token = await current_user(authorization)
     period = datetime.now(timezone.utc).date().replace(day=1).isoformat()
     rows = await supa_get(token, f"usage_records?select=requests,tokens&user_id=eq.{uid}&period=eq.{period}")
-    row = rows[0] if rows else {"requests": 0, "tokens": 0}
-    return {"period": period, **row}
+    return {"period": period, **(rows[0] if rows else {"requests": 0, "tokens": 0})}
 
 
 @app.get("/v1/keys")
 async def list_keys(authorization: str | None = Header(default=None)):
-    uid, token = await current_user(authorization)
+    _, token = await current_user(authorization)
     return {"data": await supa_get(token, "api_keys?select=id,name,key_prefix,created_at,revoked_at&order=created_at.desc")}
 
 
 @app.post("/v1/keys", status_code=201)
 async def create_key(body: KeyCreate, authorization: str | None = Header(default=None)):
     uid, token = await current_user(authorization)
-    raw = "cv_" + secrets.token_urlsafe(32)
-    record = {
-        "user_id": uid,
-        "name": body.name,
-        "key_prefix": raw[:10],
-        "key_hash": hashlib.sha256(raw.encode()).hexdigest(),
-    }
+    raw = generate_api_key()
+    record = {"user_id": uid, "name": body.name, "key_prefix": raw[:10], "key_hash": hash_api_key(raw)}
     async with httpx.AsyncClient(timeout=10) as client:
-        r = await client.post(
-            f"{SUPABASE_URL}/rest/v1/api_keys",
-            headers={**supa_headers(token), "Prefer": "return=representation"},
-            json=record,
-        )
+        r = await client.post(f"{SUPABASE_URL}/rest/v1/api_keys",
+            headers={**supa_headers(token), "Prefer": "return=representation"}, json=record)
     if r.status_code not in (200, 201):
         raise HTTPException(status_code=502, detail="Не удалось сохранить ключ")
     saved = r.json()[0]
-    # Сырой ключ показывается только один раз и не хранится.
     return {"id": saved["id"], "name": saved["name"], "key": raw, "key_prefix": saved["key_prefix"]}
 
 
@@ -159,11 +319,9 @@ async def create_key(body: KeyCreate, authorization: str | None = Header(default
 async def revoke_key(key_id: str, authorization: str | None = Header(default=None)):
     _, token = await current_user(authorization)
     async with httpx.AsyncClient(timeout=10) as client:
-        r = await client.patch(
-            f"{SUPABASE_URL}/rest/v1/api_keys?id=eq.{key_id}",
+        r = await client.patch(f"{SUPABASE_URL}/rest/v1/api_keys?id=eq.{quote(key_id, safe='')}",
             headers={**supa_headers(token), "Prefer": "return=representation"},
-            json={"revoked_at": datetime.now(timezone.utc).isoformat()},
-        )
+            json={"revoked_at": datetime.now(timezone.utc).isoformat()})
     if r.status_code not in (200, 204) or (r.status_code == 200 and not r.json()):
         raise HTTPException(status_code=404, detail="Ключ не найден")
     return {"revoked": True}
@@ -171,36 +329,45 @@ async def revoke_key(key_id: str, authorization: str | None = Header(default=Non
 
 async def consume(token: str, requested_tokens: int) -> dict:
     async with httpx.AsyncClient(timeout=10) as client:
-        r = await client.post(
-            f"{SUPABASE_URL}/rest/v1/rpc/consume_request",
-            headers=supa_headers(token),
-            json={"p_requested_tokens": requested_tokens},
-        )
+        r = await client.post(f"{SUPABASE_URL}/rest/v1/rpc/consume_request",
+            headers=supa_headers(token), json={"p_requested_tokens": requested_tokens})
     if r.status_code != 200:
         raise HTTPException(status_code=502, detail="Ошибка проверки лимитов")
     return r.json()
 
 
+async def consume_api_key(user_id: str, requested_tokens: int) -> dict:
+    async with httpx.AsyncClient(timeout=10) as client:
+        r = await client.post(f"{SUPABASE_URL}/rest/v1/rpc/consume_api_key_request",
+            headers=service_headers(), json={"p_user_id": user_id, "p_requested_tokens": requested_tokens})
+    if r.status_code != 200:
+        raise HTTPException(status_code=502, detail="Ошибка проверки лимитов")
+    return r.json()
+
+
+def quota_error(verdict: dict):
+    reason = verdict.get("reason")
+    details = {"monthly_limit": "Исчерпан месячный лимит запросов тарифа",
+               "token_limit": "Запрос превышает лимит токенов тарифа",
+               "rate_limit": "Превышен лимит запросов в минуту"}
+    raise HTTPException(status_code=429, detail=details.get(reason, "Запрос отклонён лимитами тарифа"))
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(req: ChatRequest, authorization: str | None = Header(default=None)):
-    _, token = await current_user(authorization)
-
+    auth = await authenticate(authorization)
     if not (MODEL_API_BASE_URL and MODEL_API_KEY and MODEL_NAME):
         raise HTTPException(status_code=503, detail="Модель ещё не подключена")
 
-    verdict = await consume(token, REQUEST_TOKEN_BUDGET)
+    verdict = (await consume_api_key(auth.user_id, REQUEST_TOKEN_BUDGET) if auth.api_key
+               else await consume(auth.credential, REQUEST_TOKEN_BUDGET))
     if not verdict.get("allowed"):
-        reason = verdict.get("reason")
-        detail = "Исчерпан месячный лимит запросов тарифа" if reason == "monthly_limit" else "Запрос превышает лимит токенов тарифа"
-        raise HTTPException(status_code=429, detail=detail)
+        quota_error(verdict)
 
-    # Обрезаем контекст по лимиту тарифа (системных сообщений здесь нет).
-    limit = int(verdict.get("max_context_messages", 20))
-    messages = [m.model_dump() for m in req.messages][-limit:]
-
+    limit = max(1, int(verdict.get("max_context_messages", 20)))
+    messages = [m.model_dump() for m in req.messages[-limit:]]
     payload = {"model": MODEL_NAME, "messages": messages, "stream": True}
     headers = {"Authorization": f"Bearer {MODEL_API_KEY}", "Content-Type": "application/json"}
-
     client = httpx.AsyncClient(timeout=httpx.Timeout(60.0, read=120.0))
     try:
         request = client.build_request("POST", f"{MODEL_API_BASE_URL}/chat/completions", json=payload, headers=headers)
@@ -208,7 +375,6 @@ async def chat_completions(req: ChatRequest, authorization: str | None = Header(
     except httpx.HTTPError:
         await client.aclose()
         raise HTTPException(status_code=502, detail="Модель временно недоступна")
-
     if upstream.status_code != 200:
         await upstream.aclose()
         await client.aclose()
@@ -231,5 +397,4 @@ async def chat_completions(req: ChatRequest, authorization: str | None = Header(
         finally:
             await upstream.aclose()
             await client.aclose()
-
     return StreamingResponse(generate(), media_type="text/plain; charset=utf-8")
