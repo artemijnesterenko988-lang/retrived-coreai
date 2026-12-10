@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 def normalize(value: str) -> str:
-    return re.sub(r"\\s+", " ", value.strip())
+    return re.sub(r"\s+, " ", value.strip())
 
 
 def grade(case: dict, answer: str) -> dict:
