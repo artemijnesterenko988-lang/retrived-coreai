@@ -44,6 +44,12 @@ class KeyCreate(BaseModel):
     name: str = Field(min_length=1, max_length=60)
 
 
+class GeneratedFile(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+    content: str = Field(min_length=1, max_length=2_000_000)
+    mime_type: str = Field(default="text/plain; charset=utf-8", max_length=120)
+
+
 @dataclass(frozen=True)
 class AuthContext:
     user_id: str
@@ -178,6 +184,46 @@ async def upload_file(file: UploadFile = File(...), authorization: str | None = 
                 headers=supa_headers(token),
             )
             raise HTTPException(status_code=502, detail="Файл загружен, но запись метаданных не сохранена")
+    return {"file": saved.json()[0]}
+
+
+
+@app.post("/v1/files/generated", status_code=201)
+async def save_generated_file(body: GeneratedFile, authorization: str | None = Header(default=None)):
+    uid, token = await current_user(authorization)
+    profiles = await supa_get(token, f"profiles?select=plan&id=eq.{uid}")
+    if not profiles:
+        raise HTTPException(status_code=404, detail="Профиль не найден")
+    plans = await supa_get(token, f"plans?select=max_file_mb&id=eq.{profiles[0]['plan']}")
+    if not plans:
+        raise HTTPException(status_code=404, detail="Тариф не найден")
+
+    content = body.content.encode("utf-8")
+    max_bytes = int(plans[0]["max_file_mb"]) * 1024 * 1024
+    if len(content) > max_bytes:
+        raise HTTPException(status_code=413, detail=f"Размер файла превышает лимит тарифа ({plans[0]['max_file_mb']} МБ)")
+
+    filename = Path(body.filename).name.replace(chr(92), "_").replace("/", "_").strip() or "generated.txt"
+    storage_path = f"{uid}/{secrets.token_hex(16)}-{filename}"
+    encoded_path = quote(storage_path, safe="/")
+    async with httpx.AsyncClient(timeout=60) as client:
+        uploaded = await client.post(
+            f"{SUPABASE_URL}/storage/v1/object/user-files/{encoded_path}",
+            headers={**supa_headers(token), "Content-Type": body.mime_type, "x-upsert": "false"},
+            content=content,
+        )
+        if uploaded.status_code not in (200, 201):
+            raise HTTPException(status_code=502, detail="Не удалось сохранить сгенерированный файл")
+        saved = await client.post(
+            f"{SUPABASE_URL}/rest/v1/files",
+            headers={**supa_headers(token), "Prefer": "return=representation"},
+            json={"user_id": uid, "filename": filename, "storage_path": storage_path,
+                  "size_bytes": len(content), "mime_type": body.mime_type},
+        )
+        if saved.status_code not in (200, 201) or not saved.json():
+            await client.delete(f"{SUPABASE_URL}/storage/v1/object/user-files/{encoded_path}",
+                                headers=supa_headers(token))
+            raise HTTPException(status_code=502, detail="Файл создан, но метаданные не сохранены")
     return {"file": saved.json()[0]}
 
 
