@@ -76,7 +76,7 @@ def _auth_context():
     return main.AuthContext(user_id="00000000-0000-0000-0000-000000000001", credential="jwt", api_key=False)
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_context_is_trimmed_to_plan_limit(monkeypatch):
     async def fake_auth(_auth): return _auth_context()
     monkeypatch.setattr(main, "authenticate", fake_auth)
