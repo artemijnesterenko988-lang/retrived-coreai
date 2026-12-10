@@ -122,3 +122,5 @@ body:has(.portal-page){background:#08090b}
 .settings-card{max-width:650px}.setting-line{display:flex;align-items:center;justify-content:space-between;gap:15px;padding:14px 0;border-bottom:1px solid #ffffff10}.setting-line:last-child{border:0}.setting-line>span{display:grid;gap:5px}.setting-line strong{font-size:11px}.setting-line small{font-size:9px;color:#78838e}.setting-line input{accent-color:#a5c9b6;width:17px;height:17px}
 @media(max-width:760px){.portal-page{padding:0 15px 45px}.portal-head{height:60px}.portal-head nav{gap:11px}.portal-head nav a{font-size:9px}.portal-content{margin-top:42px}.provider-layout{grid-template-columns:1fr}.models-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.account-grid{grid-template-columns:1fr}.provider-form,.provider-list,.settings-card{padding:16px}}
 @media(max-width:410px){.portal-head nav{gap:8px}.portal-head nav a{font-size:8px}.portal-brand{font-size:11px}.portal-logo{width:26px;height:26px}.models-grid{grid-template-columns:1fr}}
+
+body:has(.portal-page) .nav,body:has(.portal-page) footer.container{display:none}
