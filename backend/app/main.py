@@ -6,10 +6,11 @@ import secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Literal
+from pathlib import Path
 from urllib.parse import quote
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -116,6 +117,93 @@ async def supa_get(token: str, path: str):
         raise HTTPException(status_code=502, detail="Ошибка базы данных")
     return r.json()
 
+
+
+@app.get("/v1/files")
+async def list_files(authorization: str | None = Header(default=None)):
+    uid, token = await current_user(authorization)
+    rows = await supa_get(token, f"files?select=id,filename,size_bytes,mime_type,created_at&user_id=eq.{uid}&order=created_at.desc")
+    return {"data": rows}
+
+
+@app.post("/v1/files", status_code=201)
+async def upload_file(file: UploadFile = File(...), authorization: str | None = Header(default=None)):
+    uid, token = await current_user(authorization)
+    if not SUPABASE_URL:
+        raise HTTPException(status_code=503, detail="Хранилище не настроено")
+    if file.size is None:
+        raise HTTPException(status_code=400, detail="Не удалось определить размер файла")
+
+    profiles = await supa_get(token, f"profiles?select=plan&id=eq.{uid}")
+    if not profiles:
+        raise HTTPException(status_code=404, detail="Профиль не найден")
+    plans = await supa_get(token, f"plans?select=max_file_mb&id=eq.{profiles[0]['plan']}")
+    if not plans:
+        raise HTTPException(status_code=404, detail="Тариф не найден")
+    max_bytes = int(plans[0]["max_file_mb"]) * 1024 * 1024
+    if file.size < 1 or file.size > max_bytes:
+        raise HTTPException(status_code=413, detail=f"Размер файла превышает лимит тарифа ({plans[0]['max_file_mb']} МБ)")
+
+    filename = Path(file.filename or "upload.bin").name.replace(chr(92), "_").replace("/", "_").strip()
+    if not filename or filename in {".", ".."}:
+        filename = "upload.bin"
+    storage_path = f"{uid}/{secrets.token_hex(16)}-{filename}"
+    encoded_path = quote(storage_path, safe="/")
+    content_type = file.content_type or "application/octet-stream"
+
+    async def file_chunks():
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            yield chunk
+
+    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, read=180.0)) as client:
+        uploaded = await client.post(
+            f"{SUPABASE_URL}/storage/v1/object/user-files/{encoded_path}",
+            headers={**supa_headers(token), "Content-Type": content_type, "x-upsert": "false"},
+            content=file_chunks(),
+        )
+    if uploaded.status_code not in (200, 201):
+        raise HTTPException(status_code=502, detail="Не удалось загрузить файл в хранилище")
+
+    record = {"user_id": uid, "filename": filename, "storage_path": storage_path,
+              "size_bytes": file.size, "mime_type": content_type}
+    async with httpx.AsyncClient(timeout=10) as client:
+        saved = await client.post(f"{SUPABASE_URL}/rest/v1/files",
+            headers={**supa_headers(token), "Prefer": "return=representation"}, json=record)
+        if saved.status_code not in (200, 201) or not saved.json():
+            await client.delete(
+                f"{SUPABASE_URL}/storage/v1/object/user-files/{encoded_path}",
+                headers=supa_headers(token),
+            )
+            raise HTTPException(status_code=502, detail="Файл загружен, но запись метаданных не сохранена")
+    return {"file": saved.json()[0]}
+
+
+@app.get("/v1/files/{file_id}/download")
+async def download_file(file_id: str, authorization: str | None = Header(default=None)):
+    uid, token = await current_user(authorization)
+    rows = await supa_get(token, f"files?select=id,storage_path,filename&user_id=eq.{uid}&id=eq.{quote(file_id, safe='')}")
+    if not rows:
+        raise HTTPException(status_code=404, detail="Файл не найден")
+    storage_path = quote(rows[0]["storage_path"], safe="/")
+    async with httpx.AsyncClient(timeout=10) as client:
+        signed = await client.post(
+            f"{SUPABASE_URL}/storage/v1/object/sign/user-files/{storage_path}",
+            headers=supa_headers(token),
+            json={"expiresIn": 300},
+        )
+    if signed.status_code != 200:
+        raise HTTPException(status_code=502, detail="Не удалось создать ссылку на скачивание")
+    signed_path = signed.json().get("signedURL")
+    if not signed_path:
+        raise HTTPException(status_code=502, detail="Хранилище не вернуло подписанную ссылку")
+    if signed_path.startswith("http://") or signed_path.startswith("https://"):
+        url = signed_path
+    else:
+        url = f"{SUPABASE_URL}{signed_path if signed_path.startswith('/') else '/' + signed_path}"
+    return {"url": url, "expires_in": 300, "filename": rows[0]["filename"]}
 
 @app.get("/health")
 async def health():
