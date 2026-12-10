@@ -247,8 +247,12 @@ async def download_file(file_id: str, authorization: str | None = Header(default
         raise HTTPException(status_code=502, detail="Хранилище не вернуло подписанную ссылку")
     if signed_path.startswith("http://") or signed_path.startswith("https://"):
         url = signed_path
+    elif signed_path.startswith("/storage/v1/"):
+        url = f"{SUPABASE_URL}{signed_path}"
+    elif signed_path.startswith("/"):
+        url = f"{SUPABASE_URL}/storage/v1{signed_path}"
     else:
-        url = f"{SUPABASE_URL}{signed_path if signed_path.startswith('/') else '/' + signed_path}"
+        url = f"{SUPABASE_URL}/storage/v1/{signed_path}"
     return {"url": url, "expires_in": 300, "filename": rows[0]["filename"]}
 
 @app.get("/health")
