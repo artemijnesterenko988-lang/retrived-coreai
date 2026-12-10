@@ -1,4 +1,8 @@
 import hashlib
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest
 from fastapi.testclient import TestClient
@@ -54,7 +58,7 @@ async def test_api_key_auth_uses_hash_and_rejects_revoked(monkeypatch):
     assert exc.value.status_code == 401
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_chat_returns_429_when_quota_exhausted(monkeypatch):
     async def fake_auth(_auth): return _auth_context()
     monkeypatch.setattr(main, "authenticate", fake_auth)
@@ -74,7 +78,8 @@ def _auth_context():
 
 @pytest.mark.anyio
 async def test_context_is_trimmed_to_plan_limit(monkeypatch):
-    monkeypatch.setattr(main, "authenticate", lambda _auth: _auth_context())
+    async def fake_auth(_auth): return _auth_context()
+    monkeypatch.setattr(main, "authenticate", fake_auth)
     monkeypatch.setattr(main, "MODEL_API_BASE_URL", "https://model.example/v1")
     monkeypatch.setattr(main, "MODEL_API_KEY", "test-key")
     monkeypatch.setattr(main, "MODEL_NAME", "test-model")
