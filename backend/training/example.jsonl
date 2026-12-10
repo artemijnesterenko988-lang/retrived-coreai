@@ -1,0 +1,1 @@
+{"source_id":"coreva-original-0001","license":"CC0-1.0","license_status":"approved","category":"python","messages":[{"role":"user","content":"Write a function that doubles an integer."},{"role":"assistant","content":"def double(value: int) -> int:\n    return value * 2"}]}
