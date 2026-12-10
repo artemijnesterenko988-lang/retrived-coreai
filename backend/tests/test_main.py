@@ -28,7 +28,7 @@ def test_key_generation_and_hashing():
     assert main.hash_api_key(raw) != raw
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_api_key_auth_uses_hash_and_rejects_revoked(monkeypatch):
     monkeypatch.setattr(main, "SUPABASE_URL", "https://example.supabase.co")
     monkeypatch.setattr(main, "SUPABASE_ANON_KEY", "anon")
@@ -56,11 +56,12 @@ async def test_api_key_auth_uses_hash_and_rejects_revoked(monkeypatch):
 
 @pytest.mark.anyio
 async def test_chat_returns_429_when_quota_exhausted(monkeypatch):
-    monkeypatch.setattr(main, "authenticate", lambda _auth: _auth_context())
+    async def fake_auth(_auth): return _auth_context()
+    monkeypatch.setattr(main, "authenticate", fake_auth)
     monkeypatch.setattr(main, "MODEL_API_BASE_URL", "https://model.example/v1")
     monkeypatch.setattr(main, "MODEL_API_KEY", "test-key")
     monkeypatch.setattr(main, "MODEL_NAME", "test-model")
-    async def denied(*args): return {"allowed": False, "reason": "monthly_limit"}
+    async def denied(*args): return {"allowed": False, "reason": "rate_limit"}
     monkeypatch.setattr(main, "consume", denied)
     response = client.post("/v1/chat/completions", headers={"Authorization": "Bearer jwt"},
                            json={"messages": [{"role": "user", "content": "hello"}]})
