@@ -4,6 +4,7 @@ import { createClient } from "@/lib/supabase/client";
 
 type Message = { role: "user" | "assistant"; content: string };
 type Chat = { id: string; title: string; messages: Message[]; updatedAt: number };
+type Provider = { id: string; provider: string; label: string; model: string };
 const API = process.env.NEXT_PUBLIC_API_URL || "";
 const HISTORY = "coreva-history-v1";
 const PREFS = "coreva-prefs-v1";
@@ -22,6 +23,8 @@ export default function ChatPage() {
   const [accent, setAccent] = useState("mint");
   const [model, setModel] = useState("Модель сервера");
   const [modelReady, setModelReady] = useState(false);
+  const [providers, setProviders] = useState<Provider[]>([]);
+  const [providerId, setProviderId] = useState("");
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -58,6 +61,25 @@ export default function ChatPage() {
     loadModel();
     return () => { cancelled = true; };
   }, []);
+  useEffect(() => {
+    let cancelled = false;
+    async function loadProviders() {
+      if (!API) return;
+      try {
+        const { data } = await createClient().auth.getSession();
+        if (!data.session?.access_token) return;
+        const res = await fetch(API + "/v1/providers", { headers: { Authorization: "Bearer " + data.session.access_token } });
+        if (!res.ok) return;
+        const body = await res.json();
+        if (!cancelled && Array.isArray(body.data)) {
+          setProviders(body.data);
+          if (body.data.length) setProviderId((old) => old || body.data[0].id);
+        }
+      } catch { /* provider list unavailable */ }
+    }
+    loadProviders();
+    return () => { cancelled = true; };
+  }, []);
   const active = chats.find((chat) => chat.id === activeId);
   const messages = active?.messages || [];
   const visible = useMemo(() => chats.filter((chat) => chat.title.toLowerCase().includes(search.toLowerCase())).sort((a,b) => b.updatedAt-a.updatedAt), [chats,search]);
@@ -92,7 +114,7 @@ export default function ChatPage() {
       if (!token) throw new Error("Сессия не найдена. Войдите в аккаунт заново.");
       const res = await fetch(API + "/v1/chat/completions", {
         method:"POST", headers:{"Content-Type":"application/json",Authorization:"Bearer "+token},
-        body:JSON.stringify({messages:history}), signal:controller.signal
+        body:JSON.stringify({messages:history,provider_id:providerId||null,model:providers.find((item)=>item.id===providerId)?.model}), signal:controller.signal
       });
       if (!res.ok) { const body = await res.json().catch(() => null); throw new Error(body?.detail || "Ошибка сервера " + res.status); }
       if (!res.body) throw new Error("Сервер не вернул поток ответа.");
@@ -127,7 +149,7 @@ export default function ChatPage() {
     {drawer && <button className="sidebar-scrim" onClick={()=>setDrawer(false)} aria-label="Закрыть меню"/>}
     <main className="workspace-main">
       <header className="workspace-topbar"><div className="topbar-left"><button className="icon-button menu-toggle" onClick={()=>setDrawer(true)}>☰</button><div className="breadcrumb"><span>WORKSPACE</span><i>/</i><strong>AI Chat</strong></div></div>
-        <div className="topbar-actions"><div className={"model-chip "+(modelReady?"model-ready":"")}><span className="model-indicator"/>{model}<span className="chevron">⌄</span></div><button className="icon-button" onClick={()=>setSettings(true)}>⚙</button></div>
+        <div className="topbar-actions"><label className="model-chip"><span className="model-indicator"/><select aria-label="Выбрать провайдера" value={providerId} onChange={(e)=>setProviderId(e.target.value)}><option value="">Серверная модель</option>{providers.map((item)=><option key={item.id} value={item.id}>{item.label} · {item.model}</option>)}</select><span className="chevron">⌄</span></label><button className="icon-button" onClick={()=>setSettings(true)}>⚙</button></div>
       </header>
       <section className="conversation-area">
         {messages.length===0 ? <div className="welcome-panel">
