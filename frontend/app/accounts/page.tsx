@@ -1,0 +1,8 @@
+import { redirect } from "next/navigation";
+import Link from "next/link";
+import { createClient } from "@/lib/supabase/server";
+export default async function AccountsPage(){
+ const supabase=createClient();const {data:{user}}=await supabase.auth.getUser();if(!user)redirect("/login");
+ const {data:profile}=await supabase.from("profiles").select("display_name,plan,created_at").eq("id",user.id).single();
+ return <main className="portal-page"><header className="portal-head"><Link href="/chat" className="portal-brand"><span className="portal-logo">C</span> COREVA</Link><nav><Link href="/chat">Чат</Link><Link href="/models">Модели</Link><Link href="/providers">Провайдеры</Link><Link className="active" href="/accounts">Аккаунт</Link></nav></header><section className="portal-content"><div className="portal-kicker">COREVA / ACCOUNT</div><h1>Аккаунт</h1><p className="portal-lead">Твоя учётная запись и состояние профиля.</p><div className="account-card"><div className="account-avatar">{(profile?.display_name||user.email||"U").slice(0,1).toUpperCase()}</div><div><h2>{profile?.display_name||"Пользователь COREVA"}</h2><p>{user.email}</p></div></div><div className="account-grid"><div><span>ТАРИФ</span><strong>{profile?.plan||"free"}</strong></div><div><span>АККАУНТ СОЗДАН</span><strong>{profile?.created_at?new Date(profile.created_at).toLocaleDateString("ru-RU"):"—"}</strong></div><div><span>USER ID</span><strong className="account-id">{user.id}</strong></div></div><div className="portal-shortcuts"><Link href="/providers">Управление API →</Link><Link href="/settings">Настройки →</Link></div></section></main>;
+}
