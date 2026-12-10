@@ -26,7 +26,7 @@ export default function SignupPage() {
       password,
       options: {
         data: { display_name: name },
-        emailRedirectTo: `${window.location.origin}/profile`,
+        emailRedirectTo: `${window.location.origin}/auth/callback?next=/profile`,
       },
     });
     setLoading(false);
@@ -41,7 +41,7 @@ export default function SignupPage() {
     return (
       <div className="form">
         <h1 style={{ margin: 0, fontSize: 24 }}>Проверьте почту</h1>
-        <p className="note">Мы отправили письмо для подтверждения на {email}. После подтверждения войдите в аккаунт.</p>
+        <p className="note">Мы отправили письмо для подтверждения на {email}. После подтверждения вы попадёте в профиль.</p>
         <Link className="btn btn-primary" href="/login">Перейти ко входу</Link>
       </div>
     );
