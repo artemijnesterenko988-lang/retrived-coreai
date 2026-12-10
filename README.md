@@ -46,9 +46,11 @@ python evals/run_eval.py --predictions evals/predictions.jsonl
 - [x] Серверная проверка отзыва ключа и SHA-256 хэша.
 - [x] Общий месячный и поминутный лимит для JWT и API-ключей (миграция применена).
 - [x] Первичный набор backend-тестов и reference-based eval cases.
+- [x] Private Storage bucket, per-user Storage policies, upload, generated text artifact persistence and signed download URLs.
+- [x] Технический план LoRA/QLoRA и предварительная оценка стоимости (обучение не запускалось).
 - [ ] Запуск pytest и frontend build в CI/локальной среде.
 - [ ] Подключение провайдера модели и секретов в Render.
-- [ ] Файловый API, админ-панель, платежи.
+- [ ] Админ-панель и платежи.
 - [ ] Выбор workspace Render владельцем.
 - [ ] Обучение собственной модели — не запускалось.
 
