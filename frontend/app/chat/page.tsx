@@ -142,7 +142,7 @@ export default function ChatPage() {
         <button className="history-select" onClick={()=>{setActiveId(chat.id);setDrawer(false);}}><span className="history-icon">◌</span><span className="history-title">{chat.title}</span></button>
         <button className="history-delete" onClick={()=>deleteChat(chat.id)} aria-label="Удалить чат">×</button>
       </div>) : <div className="history-empty">{search ? "Ничего не найдено" : "Твои беседы появятся здесь"}</div>}</div>
-      <div className="sidebar-bottom"><button className="sidebar-link" onClick={()=>setSettings(true)}><span>⚙</span> Настройки</button><a className="sidebar-link" href="/profile"><span>◉</span> Аккаунт</a>
+      <div className="sidebar-bottom"><a className="sidebar-link" href="/models"><span>◇</span> Модели</a><a className="sidebar-link" href="/providers"><span>⌘</span> Провайдеры API</a><button className="sidebar-link" onClick={()=>setSettings(true)}><span>⚙</span> Настройки</button><a className="sidebar-link" href="/accounts"><span>◉</span> Аккаунт</a>
         <div className="workspace-user"><div className="user-avatar">U</div><div><strong>Мой аккаунт</strong><span>COREVA member</span></div><b>···</b></div>
       </div>
     </aside>
