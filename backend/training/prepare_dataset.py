@@ -58,7 +58,7 @@ def validate_record(row: Any, line_number: int) -> tuple[dict[str, Any] | None, 
             errors.append(f"line {line_number}: message {index} must be an object")
             continue
         role, content = message.get("role"), message.get("content")
-        if role not in ALLOWED_ROLES:
+        if not isinstance(role, str) or role not in ALLOWED_ROLES:
             errors.append(f"line {line_number}: message {index} has unsupported role")
         else:
             roles.append(role)
