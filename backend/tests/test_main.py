@@ -58,6 +58,34 @@ async def test_api_key_auth_uses_hash_and_rejects_revoked(monkeypatch):
     assert exc.value.status_code == 401
 
 
+
+@pytest.mark.asyncio
+async def test_api_key_auth_accepts_active_key(monkeypatch):
+    monkeypatch.setattr(main, "SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr(main, "SUPABASE_ANON_KEY", "anon")
+    monkeypatch.setattr(main, "SUPABASE_SERVICE_ROLE_KEY", "service-secret")
+
+    class Response:
+        status_code = 200
+        def json(self):
+            return [{"user_id": "00000000-0000-0000-0000-000000000001"}]
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def get(self, url, headers):
+            assert headers["Authorization"] == "Bearer service-secret"
+            assert "key_hash=eq." + main.hash_api_key("cv_example") in url
+            return Response()
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeClient)
+    auth = await main.authenticate("Bearer cv_example")
+    assert auth.user_id == "00000000-0000-0000-0000-000000000001"
+    assert auth.api_key is True
+    assert auth.credential == main.hash_api_key("cv_example")
+
+
 @pytest.mark.asyncio
 async def test_chat_returns_429_when_quota_exhausted(monkeypatch):
     async def fake_auth(_auth): return _auth_context()
